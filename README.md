@@ -8,7 +8,7 @@ Deterministic paper-trading bot for the make.fun Stocks Race 24h competition. It
 
 ## Strategy
 
-- Entry: the close must be at least 10 bps above the close 10 bars ago, after a 3-bar cooldown following an exit. Signals are ranked by strength; the strongest get filled first.
+- Entry: the close must be at least 5 bps above the close 10 bars ago, after a cooldown following an exit: 5 bars after a profit-take or a stop-out, 3 bars after any other exit. A win means the move is spent and a loss means chop or a reversal, and the next few bars are where re-entries lose money. Signals are ranked by strength; the strongest get filled first.
 - Sizing: conviction is `(range / 96 bps) ^ 3`, capped at 1, times a 45% of equity position limit, and capped again by the latest pool depth so the order's own price impact stays inside its slippage budget.
 - Exits: a trailing rule (once the peak gain reaches 140 bps, exit after giving back 15 bps), a 65 bps hard stop, a 55-bar maximum hold, and a flatten in the last minutes. A 14% equity drawdown halts all new entries.
 - Long only, no leverage, no network, no wall clock, no files outside the repository. Two runs on the same data produce the same orders.
@@ -21,6 +21,6 @@ From the supplied kit directory, grade the entry with `node cli/makefun.mjs grad
 
 ## Dev window results (official grade-local, process driver)
 
-- Net PnL +8.96 USDC on the 24-hour dev window (100 trades, 0.45% max drawdown, 0 rejected orders); at doubled fees +4.36 USDC.
+- Net PnL +12.07 USDC on the 24-hour dev window (102 trades, 0.41% max drawdown, 0 rejected orders); at doubled fees +7.92 USDC. The round-2 change (asymmetric 5-bar cooldowns, entry 12 -> 5 bps) kept the slice pass rate at 15/41 and raised dev PnL from +8.96.
 - Rolling 240-minute slices: 15 of 41 pass both bars (net PnL above 0 and at least 20 trades), up from 8 of 41 for the unoptimized version at the same entry logic. Worst slice -0.91 USDC.
 - The full window's PnL comes almost entirely from NVDAX momentum; the other symbols add little and are kept only for diversification.

@@ -1,16 +1,18 @@
-# Development and validation report (Muse-optimized entry)
+# Development and validation report (Muse round-2 optimized entry)
 
 Paper-trading bot for the make.fun Stocks Race 24h competition
 (`stocks-race-24h-20261202-0400`). It trades NVDAX, QQQX, SPYX and TSLAX
 on 1-minute on-chain prices with 1,000 USDC of paper money. Long only, no
 leverage, no network, no wall clock. This file describes what was built,
-how it was tuned, and what the official tools measured.
+how it was tuned, and what the official tools measured. Round 1 (v1) is
+in `../muse-opt/`; this round-2 entry is a clean rewrite of the same
+strategy with one structural change (asymmetric cooldowns, below).
 
 ## Strategy
 
 Momentum with volatility-scaled sizing. Each minute, for each symbol, the
-bot looks at the close 10 bars ago: if the close is at least 12 bps above
-it, and at least 3 bars have passed since that symbol's last exit, it buys.
+bot looks at the close 10 bars ago: if the close is at least 5 bps above
+it, and the cooldown since that symbol's last exit has passed, it buys.
 The buy size is conviction times a 45% of equity position limit, where
 conviction is `(10-bar range / 96 bps) ^ 3` capped at 1, and the spend is
 capped again by the latest pool depth so the order's own price impact stays
@@ -18,22 +20,37 @@ inside its slippage budget. Exits: a trailing rule (once the peak gain
 reaches 140 bps, exit after giving back 15 bps), a 65 bps hard stop, a
 55-bar maximum hold, and a flatten in the last minutes. A 14% equity
 drawdown halts all new entries. Signals are ranked by strength; the
-strongest get filled first.
+strongest get filled first. TSLAX keeps its own entry/stop/hold
+(12/65/55).
+
+The round-2 change: the cooldown after an exit is asymmetric — 5 bars
+after a profit-take exit and 5 bars after a stop-out, 3 bars after any
+other exit (max-age, flatten). A win means the move is spent and a loss
+means chop or a reversal, and in both cases the next few bars are where
+re-entries lose money. The entry bar moved from 12 bps to 5 bps; the
+lower bar adds two trades on the dev window and no longer binds, because
+trade counts are set by position occupancy and cooldowns, not by the
+entry threshold.
 
 ## Official dev window (grade-local, process driver)
 
-| Metric | GPT baseline | Muse-optimized |
+| Metric | v1 | Round-2 (this entry) |
 |---|---:|---:|
-| Net PnL | +9.919801 USDC | +8.9615 USDC |
-| Net PnL at doubled fees | +6.443719 USDC | +4.3562 USDC |
-| Trades | 74 | 100 |
-| Win rate | 27.0% | 22.0% |
-| Max drawdown | 0.327% | 0.445% |
+| Net PnL | +8.9615 USDC | **+12.0678 USDC** |
+| Net PnL at doubled fees | +4.3562 USDC | **+7.9244 USDC** |
+| 90% interval | -0.92 .. +18.85 | -0.63 .. +24.76 |
+| Trades | 100 | 102 |
+| Win rate | 22.0% | 25.5% |
+| Max drawdown | 0.445% | 0.413% |
 | Rejected orders | 0 | 0 |
 | Guardrails | met | met |
 
-The dev gate needs net PnL above 0; both versions pass it. The optimized
-version trades 5% less PnL for far better robustness (next section).
+Official grade-local on this file: action_log_sha256
+`638393617be6c0f1c3e85eb9dfda7e2d21059c835228d6d8bc026bf53e17f865`,
+result_sha256
+`b8085572c7c38307cc877c30049109b8bf246fbc7f62560dac1075cf4bbaf407`,
+L1 regrade reproduced byte for byte. Per symbol: NVDAX +12.407 (50
+trades), QQQX -0.027 (16), SPYX -0.025 (6), TSLAX -0.287 (30).
 
 ## Rolling 240-minute slices (the honest metric)
 
@@ -41,76 +58,71 @@ Each slice restarts with 1,000 USDC and an empty book and is settled
 independently. A slice double-passes when its net PnL is above 0 and it
 made at least 20 trades. 41 slices, one starting every 30 minutes.
 
-| Metric | GPT baseline | Muse-optimized |
+| Metric | v1 | Round-2 |
 |---|---:|---:|
-| Double-pass | 8/41 (19.5%) | 15/41 (36.6%) |
-| Slices with >= 20 trades | 8 | 17 |
-| Slices with PnL > 0 | 18 | 17 |
-| Median slice PnL | -0.023 USDC | -0.102 USDC |
-| Worst slice | -5.15 USDC | -0.91 USDC |
-| Avg trades per slice | 13.3 | 17.3 |
+| Double-pass | 15/41 (36.6%) | 15/41 (36.6%) |
+| Slices with >= 20 trades | 17 | 17 |
+| Slices with PnL > 0 | 17 | 17 |
+| Median slice PnL | -0.102 USDC | -0.103 USDC |
+| Worst slice | -0.91 USDC | -0.91 USDC |
+| Avg trades per slice | 17.3 | 17.6 |
 
-The full window's PnL comes almost entirely from one NVDAX burst in the
-middle of the day; the first 2 hours and the last 8 hours are flat chop
-where a momentum bot pays about 42 bps per round trip and bleeds. The
-baseline's worst slice (-5.15 USDC) is a sharp NVDAX reversal that caught
-its positions; the wider 65 bps stop rides through that dip instead of
-selling at the bottom.
+The pass rate did not move: the same 15 slices pass. Two slices are
+PnL-positive with too few trades (start 180: 16 trades, +6.71; start 240:
+18 trades, +11.18) and two are trade-rich but negative (start 360: -0.50,
+22 trades; start 690: -0.92, 22 trades). The other 22 slices are chop
+with 6–18 trades and small losses.
 
-## What was tried (parameter sweep, ~90 configs)
+## Why the pass rate is stuck at 15/41 (measured, not assumed)
 
-Each config was scored on the full window (1x and doubled fees) and on all
-41 slices. The sweep varied one knob at a time from the baseline, then
-combined the winners.
+A direct edge measurement on the dev data (10-bar return vs the next
+non-overlapping 10-bar return): NVDAX correlation -0.037, TSLAX -0.104,
+QQQX +0.143, SPYX +0.118. After a dip of 20 bps or more, the next 10-bar
+return averages +3.9 bps (NVDAX, n=339) and +10.5 bps (TSLAX, n=58) —
+both far below the ~42 bps a full-size round trip pays in fees, slippage
+and impact. After a rise of 12 bps or more, the next return averages
++1.6 bps (NVDAX). The profit does not come from the average momentum
+trade; it comes from the fat tail — the 9% of entries whose next move
+exceeds 42 bps (best trips +6.47, +4.53, +2.56 USDC). QQQX and SPYX
+10-bar ranges sit at 1–9 bps (median 4 and 1), so they can never clear
+the round-trip cost; their trades exist only to carry slices over the
+20-trade bar. The 22 chop slices have no burst and negative per-trade
+expected value after costs, so no entry/exit rule inside this strategy
+family converts them — every idea below was measured against that fact.
 
-- Sizing exponent 4 -> 3: the single best lever. It raises conviction on
-  ordinary ranges, so fewer signals are skipped for being below the 1 USDC
-  minimum and the bot trades more. Pass 8 -> 14, dev PnL 9.92 -> 8.38.
-  Exponent 2 overdoes it (pass 13, dev PnL 4.06, median slice -0.38).
-- Hard stop 55 -> 65 bps: pass 14 -> 15, worst slice -5.15 -> -0.91.
-  Stop 80 also fixes the worst slice but pass falls back to 13; stop 100
-  and 120 are no better than 55.
-- Position cap 4300 -> 5000 bps (binds at 45% of equity): dev PnL
-  9.92 -> 10.31 alone, and pass 14 when combined with exponent 3.
-- Lookback 10 is a sharp optimum: 6, 15, 20 and 30 are all worse, some
-  deeply negative. The edge is in the first 10 bars; longer windows enter
-  after the burst is over.
-- Entry 10 -> 12 bps: same pass (15), marginally better PnL (+8.96 vs
-  +8.95). Entry 15/20/30 all lose pass.
-- Max age 55 -> 40 with exponent 3: pass 14 but dev PnL 6.46; age 20
-  over-trades and halves PnL. Age 55 stays.
-- Profit 140 bps and trail 15 bps: profit 100 is identical, profit 200
-  and a pure trailing stop (profit 0) are both much worse. The 140 bps
-  activation gate is what keeps the trail from churning on noise.
-- Cooldown 3 bars is protective: 1 and 2 bars lose pass, and re-entering
-  immediately after a winning exit (winCooldown 0/1) turns the dev window
-  negative. An exit happened for a reason; chasing the same trend at once
-  catches the reversal.
-- Reversal exits (sell on a 3-bar drop of 10-20 bps) hurt badly: they fire
-  on ordinary chop dips and lock in losses. Removed.
-- Strength-based sizing and breakout entries both hurt badly (the market
-  mean-reverts at highs; the edge is the early move, not the breakout).
-  Removed.
-- Minimum-range and minimum-conviction filters: they cut trade counts
-  below the 20-trade bar and lose pass. Removed.
+## What round 2 tried (each scored on the full window + all 41 slices)
 
-The final settings are the plain combination that won: lookback 10,
-entry 12 bps, profit 140, stop 65, trail 15, max age 55, cooldown 3,
-weight 5000, full-size range 96, sizing exponent 3.
+Winners (kept): asymmetric cooldowns — coolWin 3 -> 5 alone raises dev
+PnL 8.96 -> 11.71 at the same 15 passes; coolLoss 3 -> 5 adds a little
+more (12.07, doubled fees 7.92). coolWin 4 gives 10.14; coolWin 6, 7 and
+10 all collapse to 13 passes and 7.16 — 5 is a sharp peak. Entry 12 -> 5
+adds two trades and +0.2 PnL on top of the cooldowns.
 
-## Stress tests
+Dead ends (measured, all rejected): efficiency filter on entries
+(0.35/0.45/0.55 — dev PnL goes negative, pass 2, because it delays
+entries past the first-10-bars edge); fast re-entry after wins (coolWin
+0/1 — dev PnL -4.30/-1.94, pass 6/7); mean-reversion dip buys in chop
+(four parameter sets — dev PnL -3.28 to +4.87, pass 5–6; the dips keep
+dipping); pyramiding into winners (rejected orders, pass 7–13);
+size-by-trend halving, at any threshold (loses a pass and up to 1 USDC
+of mid-slice PnL — it under-sizes exactly the early entries that make
+money); burst-chaser fast re-entry after big wins (worst slice -6.04,
+pass 13); dropping TSLAX (pass 4 — its trades carry slices over the
+20-trade bar); raising the TSLAX entry bar (pass 10); tighter TSLAX stop
+or shorter TSLA hold (pass 11–14); maxAge 65/80 (pass 12–13); earlier
+trail activation (pass 14).
 
-(Numbers below are from the official BarsEngine replay on the final entry.)
+## Stress tests (official BarsEngine replay on this entry)
 
 - Missing bars (one bar in 59 dropped per symbol, offset per symbol):
-  net PnL +8.98 USDC, 102 trades, 2 rejections, max drawdown 0.45%.
+  net PnL +12.09 USDC, 104 trades, 1 rejection, max drawdown 0.41%.
 - Flat market (every bar frozen at the first close): 0 trades, 0 PnL.
   The bot never trades without a move.
 - Shock (all prices -18% over 15 minutes, then partial recovery):
-  net PnL -90.84 USDC, 108 trades, max drawdown 12.20%. A shock of this
+  net PnL -91.89 USDC, 108 trades, max drawdown 12.35%. A shock of this
   size is outside the dev window's range; the stop and the drawdown halt
   limit the damage, but the bot cannot make money in a crash it cannot see
-  coming.
+  coming. (v1: -90.84, 12.20% — the same risk profile.)
 
 ## Reproduce
 
